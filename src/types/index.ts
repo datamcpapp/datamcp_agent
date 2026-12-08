@@ -20,27 +20,44 @@ export interface AgentConfig {
  * The agent already has the database configuration locally.
  */
 export interface QueryRequest {
+  authorizationId?: string;
+  originGroups?: import("../services/token-origin-proof").TokenOrigin[][];
   queryId: string;
   sql: string;
   params: unknown[];
   timeoutMs: number;
   readOnly?: boolean;
   maxRows?: number;
+  includeProvenance?: boolean;
   executionContext?: "postgres-health";
   issuedAt?: number;
   deadlineAt?: number;
+}
+
+export interface QueryField {
+  name: string;
+  dataTypeID?: number;
+  tableID?: number;
+  columnID?: number;
+  declaredTypeId?: number;
+  schema?: string;
+  table?: string;
+  column?: string;
+  relationKind?: string;
 }
 
 export interface QueryResult {
   queryId: string;
   success: boolean;
   rows?: unknown[];
-  fields?: { name: string }[];
+  fields?: QueryField[];
+  provenanceV1?: true;
   rowCount?: number;
   truncated?: boolean;
   error?: string;
   duration: number;
-  terminalState?: "completed" | "cancelled" | "failed" | "busy" | "uncertain";
+  terminalState?:
+    "completed" | "cancelled" | "failed" | "busy" | "uncertain" | "committed";
 }
 
 export interface SchemaRequest {
@@ -110,6 +127,8 @@ export interface HealthCheckResult {
 export interface HeartbeatData {
   capabilities?: {
     readOnlyRequestV1: boolean;
+    queryProvenanceV1: true;
+    tokenOriginProofV1: true;
     healthExecutionV1: boolean;
     healthActiveQueryId: string | null;
     clockAt: number;
