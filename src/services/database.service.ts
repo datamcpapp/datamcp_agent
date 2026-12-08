@@ -147,32 +147,49 @@ export class DatabaseService {
       const fields = includeProvenance
         ? await resolveQueryProvenance(client, result.fields, remainingTimeout)
         : (result.fields ?? []).map((f) => ({ name: f.name }));
-      const metadataBytes = includeProvenance
-        ? Buffer.byteLength(JSON.stringify(fields), 'utf8')
+      const rowCount = result.rowCount ?? 0;
+      const response: AgentQueryResult = {
+        queryId,
+        success: true,
+        rows: [],
+        fields,
+        ...(includeProvenance ? { provenanceV1: true } : {}),
+        rowCount: readOnly ? maxRows : rowCount,
+        truncated: false,
+        duration: Number.MAX_SAFE_INTEGER,
+      };
+      const envelopeBytes = includeProvenance
+        ? Buffer.byteLength(JSON.stringify(response), 'utf8') - '[]'.length
         : 0;
-      const capped = collector.finish(metadataBytes);
-      if (includeProvenance) remainingTimeout();
+      const capped = collector.finish(envelopeBytes);
+      let commit: string | (QueryConfig & { query_timeout: number }) = 'COMMIT';
+      if (includeProvenance) {
+        if (!readOnly) {
+          await client.query(`SET LOCAL statement_timeout = ${remainingTimeout()}`);
+          await client.query('SET CONSTRAINTS ALL IMMEDIATE');
+        }
+        await client.query(`SET LOCAL statement_timeout = ${remainingTimeout()}`);
+        commit = { text: 'COMMIT', query_timeout: remainingTimeout() };
+      }
       commitStarted = true;
-      await client.query('COMMIT');
+      await client.query(commit);
       inTransaction = false;
 
       const duration = Date.now() - startTime;
       logger.info(`Query ${queryId} ok`, { duration, rowCount: result.rowCount });
 
       return {
-        queryId,
-        success: true,
+        ...response,
         rows: capped.rows,
-        fields,
-        ...(includeProvenance ? { provenanceV1: true as const } : {}),
-        rowCount: readOnly ? capped.rows.length : (result.rowCount ?? 0),
+        rowCount: readOnly ? capped.rows.length : rowCount,
         truncated: capped.truncated,
         duration,
       };
     } catch (error) {
       const duration = Date.now() - startTime;
+      const unknownWriteOutcome = commitStarted && !readOnly;
       const errorMessage =
-        commitStarted && !readOnly
+        unknownWriteOutcome
           ? 'Write outcome unknown: COMMIT may have succeeded. Check the data before retrying.'
           : includeProvenance
             ? 'Protected query failed'
@@ -184,10 +201,15 @@ export class DatabaseService {
         queryId,
         success: false,
         error: errorMessage,
+        ...(includeProvenance && unknownWriteOutcome
+          ? { terminalState: 'uncertain' }
+          : {}),
         duration,
       };
     } finally {
-      if (client) {
+      if (includeProvenance && commitStarted && inTransaction) {
+        client?.release(true);
+      } else if (client) {
         if (inTransaction) await client.query('ROLLBACK').catch(() => {});
         client.release();
       }

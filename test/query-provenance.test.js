@@ -1,6 +1,7 @@
 const assert = require('node:assert/strict');
 const { EventEmitter } = require('node:events');
 const { test } = require('node:test');
+const { Client } = require('pg');
 const { AgentService } = require('../dist/services/agent.service');
 const { DatabaseService } = require('../dist/services/database.service');
 
@@ -20,6 +21,10 @@ function pgField(name, dataTypeID, tableID, columnID) {
   return { name, dataTypeID, tableID, columnID, format: 'text' };
 }
 
+function isCommit(statement) {
+  return statement === 'COMMIT' || statement.text === 'COMMIT';
+}
+
 function databaseFixture({
   fields,
   rows = [],
@@ -34,7 +39,9 @@ function databaseFixture({
     connect: async () => ({
       query: async (statement, values) => {
         calls.push({ statement, values });
-        if (typeof statement !== 'string') {
+        if (isCommit(statement)) {
+          if (commitError) throw commitError;
+        } else if (typeof statement !== 'string') {
           process.nextTick(() => {
             if (error) {
               statement.emit('error', error);
@@ -48,8 +55,6 @@ function databaseFixture({
           });
         } else if (statement.includes('pg_catalog.pg_attribute')) {
           return { rows: catalogRows };
-        } else if (statement === 'COMMIT' && commitError) {
-          throw commitError;
         }
       },
       release: () => {},
@@ -139,7 +144,7 @@ test('preserves duplicate aliases, parameter positions and original column ident
   assert.deepEqual(catalogs[0].values, [[1234], [2]]);
   assert.ok(
     calls.indexOf(catalogs[0]) <
-      calls.findIndex(({ statement }) => statement === 'COMMIT'),
+      calls.findIndex(({ statement }) => isCommit(statement)),
   );
 });
 
@@ -194,6 +199,34 @@ test('counts provenance metadata against the response byte cap', async () => {
   assert.ok(Buffer.byteLength(JSON.stringify(result)) < 512 * 1024);
 });
 
+test('rejects a writable result that fits the row and fields budget but overruns the success response budget', async () => {
+  const fieldBytes = Buffer.byteLength(
+    JSON.stringify([{ name: 'alias', ...contact }]),
+  );
+  const row = ['x'.repeat(512 * 1024 - fieldBytes - 6)];
+  const { database, calls } = databaseFixture({
+    fields: [pgField('alias', 25, 1234, 2)],
+    rows: [row],
+    catalogRows: [contact],
+  });
+  const result = await database.executeQuery(
+    request(
+      'UPDATE private.people SET contact = $1 RETURNING contact AS alias',
+      {
+        params: ['synthetic'],
+        readOnly: false,
+      },
+    ),
+  );
+  assert.equal(result.success, false);
+  assert.equal(result.rows, undefined);
+  assert.equal(
+    calls.some(({ statement }) => isCommit(statement)),
+    false,
+  );
+  assert.equal(calls.at(-1).statement, 'ROLLBACK');
+});
+
 test('fails closed and rolls back writable queries when their origin metadata is invalid', async () => {
   for (const [field, catalogRows] of [
     [pgField('alias', 25, 1234, 2), []],
@@ -219,7 +252,7 @@ test('fails closed and rolls back writable queries when their origin metadata is
     assert.equal(result.rows, undefined);
     assert.equal(JSON.stringify(result).includes('secret-marker'), false);
     assert.equal(
-      calls.some(({ statement }) => statement === 'COMMIT'),
+      calls.some(({ statement }) => isCommit(statement)),
       false,
     );
     assert.equal(calls.at(-1).statement, 'ROLLBACK');
@@ -239,11 +272,11 @@ test('uses the same deadline for SQL and provenance lookup', async (context) => 
     request('SELECT contact AS alias FROM private.people', { timeoutMs: 1000 }),
   );
   assert.equal(result.success, true, result.error);
-  assert.ok(
-    calls.some(
-      ({ statement }) => statement === 'SET LOCAL statement_timeout = 100',
-    ),
-  );
+  assert.equal(calls.at(-2).statement, 'SET LOCAL statement_timeout = 100');
+  assert.deepEqual(calls.at(-1).statement, {
+    text: 'COMMIT',
+    query_timeout: 100,
+  });
 });
 
 test('redacts protected query errors and preserves unknown write outcomes', async () => {
@@ -267,10 +300,12 @@ test('redacts protected query errors and preserves unknown write outcomes', asyn
     }),
   );
   assert.equal(uncertain.success, false);
+  assert.equal(uncertain.terminalState, 'uncertain');
   assert.match(uncertain.error, /Write outcome unknown/);
   assert.equal(JSON.stringify(uncertain).includes('secret-marker'), false);
 });
 
+const databaseUrl = process.env.DATAMCP_TEST_DATABASE_URL;
 const readerUrl = process.env.DATAMCP_TEST_PROVENANCE_READER_URL;
 const deniedUrl = process.env.DATAMCP_TEST_PROVENANCE_DENIED_URL;
 
@@ -371,6 +406,51 @@ test(
       ]);
       assert.deepEqual(expression.rows, [[1]]);
     } finally {
+      await database.closeAll();
+    }
+  },
+);
+
+test(
+  'bounds a deferred PostgreSQL commit trigger by the remaining protected deadline',
+  { skip: !databaseUrl || process.env.DATAMCP_TEST_WRITE !== '1' },
+  async () => {
+    const client = new Client({ connectionString: databaseUrl });
+    const database = new DatabaseService(databaseUrl);
+    const schema = `provenance_deadline_${process.pid}_${Date.now()}`;
+    await client.connect();
+    try {
+      await client.query(`
+        CREATE SCHEMA ${schema};
+        CREATE TABLE ${schema}.writes (id integer);
+        CREATE FUNCTION ${schema}.delay_commit() RETURNS trigger
+          LANGUAGE plpgsql AS $$ BEGIN PERFORM pg_catalog.pg_sleep(0.75); RETURN NEW; END $$;
+        CREATE CONSTRAINT TRIGGER deferred_commit AFTER INSERT ON ${schema}.writes
+          DEFERRABLE INITIALLY DEFERRED FOR EACH ROW EXECUTE FUNCTION ${schema}.delay_commit();
+      `);
+      const result = await database.executeQuery(
+        request(
+          `INSERT INTO ${schema}.writes SELECT 1 FROM pg_catalog.pg_sleep(0.75)`,
+          {
+            timeoutMs: 1200,
+            readOnly: false,
+          },
+        ),
+      );
+      assert.equal(result.success, false);
+      assert.equal(result.terminalState, undefined);
+      const persisted = await client.query(`SELECT id FROM ${schema}.writes`);
+      assert.deepEqual(persisted.rows, []);
+
+      const permitted = await database.executeQuery(
+        request(`INSERT INTO ${schema}.writes VALUES (2)`, { readOnly: false }),
+      );
+      assert.equal(permitted.success, true, permitted.error);
+      const committed = await client.query(`SELECT id FROM ${schema}.writes`);
+      assert.deepEqual(committed.rows, [{ id: 2 }]);
+    } finally {
+      await client.query(`DROP SCHEMA IF EXISTS ${schema} CASCADE`);
+      await client.end();
       await database.closeAll();
     }
   },

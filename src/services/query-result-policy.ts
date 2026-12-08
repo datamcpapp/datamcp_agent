@@ -61,13 +61,13 @@ export function createAgentRowCollector<T>(maxRows: number) {
       rowSizes.push(rowBytes);
       bytes += rowBytes;
     },
-    finish(metadataBytes = 0) {
-      while (bytes + metadataBytes > MAX_BYTES && result.length > 1) {
+    finish(envelopeBytes = 0) {
+      while (bytes + envelopeBytes > MAX_BYTES && result.length > 1) {
         result.pop();
         bytes -= rowSizes.pop()!;
         truncated = true;
       }
-      if (bytes + metadataBytes > MAX_BYTES) {
+      if (bytes + envelopeBytes > MAX_BYTES) {
         throw new Error('Query result exceeds the response size limit');
       }
       if (oversized) {
