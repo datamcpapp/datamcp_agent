@@ -68,7 +68,7 @@ export class AgentService {
       connectionId: this.config.connectionId,
       agentVersion: VERSION,
       hostname: os.hostname(),
-      capabilities: this.healthCapabilities(),
+      capabilities: this.capabilities(),
     };
     if (this.config.agentToken) auth.agentToken = this.config.agentToken;
     else if (this.config.apiKey) auth.apiKey = this.config.apiKey;
@@ -188,7 +188,12 @@ export class AgentService {
           result = {
             queryId: request.queryId,
             success: false,
-            error: error instanceof Error ? error.message : "Unknown error",
+            error:
+              request.includeProvenance === true
+                ? "Protected query failed"
+                : error instanceof Error
+                  ? error.message
+                  : "Unknown error",
             duration: 0,
           };
         }
@@ -271,7 +276,7 @@ export class AgentService {
     });
     const heartbeat: HeartbeatData = {
       version: VERSION,
-      capabilities: this.healthCapabilities(),
+      capabilities: this.capabilities(),
       metadata: {
         hostname: os.hostname(),
         platform: os.platform(),
@@ -282,9 +287,10 @@ export class AgentService {
     this.socket.emit("heartbeat", heartbeat);
   }
 
-  private healthCapabilities() {
+  private capabilities(): NonNullable<HeartbeatData["capabilities"]> {
     return {
       readOnlyRequestV1: true,
+      queryProvenanceV1: true,
       healthExecutionV1: true,
       healthActiveQueryId: this.healthExecutor.activeQueryId,
       clockAt: Date.now(),

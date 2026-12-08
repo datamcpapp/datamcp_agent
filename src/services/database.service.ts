@@ -15,6 +15,7 @@ import {
   createAgentRowCollector,
   resolveMaxRows,
 } from './query-result-policy';
+import { resolveQueryProvenance } from './query-provenance';
 
 interface TableRow {
   table_schema: string;
@@ -94,6 +95,7 @@ export class DatabaseService {
   async executeQuery(request: QueryRequest): Promise<AgentQueryResult> {
     const startTime = Date.now();
     const { queryId, sql, params, timeoutMs = 30000 } = request;
+    const includeProvenance = request.includeProvenance === true;
     const readOnly = this.readOnlyCeiling || request.readOnly !== false;
     const maxRows = resolveMaxRows(request.maxRows);
 
@@ -107,16 +109,34 @@ export class DatabaseService {
         1000,
         Math.min(600_000, Math.floor(timeoutMs)),
       );
-      await client.query(readOnly ? 'BEGIN TRANSACTION READ ONLY' : 'BEGIN');
+      const deadline = Math.min(
+        startTime + clampedTimeout,
+        request.deadlineAt ?? Infinity,
+      );
+      const remainingTimeout = () => {
+        const remaining = Math.floor(deadline - Date.now());
+        if (!Number.isFinite(remaining) || remaining < 1) {
+          throw new Error('Protected query deadline expired');
+        }
+        return remaining;
+      };
+      const transaction = includeProvenance
+        ? `BEGIN ISOLATION LEVEL REPEATABLE READ${readOnly ? ' READ ONLY' : ''}`
+        : readOnly
+          ? 'BEGIN TRANSACTION READ ONLY'
+          : 'BEGIN';
+      await client.query(transaction);
       inTransaction = true;
-      await client.query(`SET LOCAL statement_timeout = ${clampedTimeout}`);
+      const statementTimeout = includeProvenance ? remainingTimeout() : clampedTimeout;
+      await client.query(`SET LOCAL statement_timeout = ${statementTimeout}`);
 
       const queryConfig: QueryConfig & { queryMode: 'extended' } = {
         text: readOnly ? boundReadQuery(sql, maxRows) : sql,
         values: params ?? [],
         queryMode: 'extended',
+        ...(includeProvenance ? { rowMode: 'array' } : {}),
       };
-      const collector = createAgentRowCollector<Record<string, unknown>>(maxRows);
+      const collector = createAgentRowCollector<unknown>(maxRows);
       const streamingQuery = new Query(queryConfig);
       streamingQuery.on('row', (row) => collector.add(row));
       const result = await new Promise<QueryResult>((resolve, reject) => {
@@ -124,7 +144,14 @@ export class DatabaseService {
         streamingQuery.once('end', resolve);
         client!.query(streamingQuery);
       });
-      const capped = collector.finish();
+      const fields = includeProvenance
+        ? await resolveQueryProvenance(client, result.fields, remainingTimeout)
+        : (result.fields ?? []).map((f) => ({ name: f.name }));
+      const metadataBytes = includeProvenance
+        ? Buffer.byteLength(JSON.stringify(fields), 'utf8')
+        : 0;
+      const capped = collector.finish(metadataBytes);
+      if (includeProvenance) remainingTimeout();
       commitStarted = true;
       await client.query('COMMIT');
       inTransaction = false;
@@ -136,7 +163,8 @@ export class DatabaseService {
         queryId,
         success: true,
         rows: capped.rows,
-        fields: (result.fields ?? []).map((f) => ({ name: f.name })),
+        fields,
+        ...(includeProvenance ? { provenanceV1: true as const } : {}),
         rowCount: readOnly ? capped.rows.length : (result.rowCount ?? 0),
         truncated: capped.truncated,
         duration,
@@ -146,9 +174,11 @@ export class DatabaseService {
       const errorMessage =
         commitStarted && !readOnly
           ? 'Write outcome unknown: COMMIT may have succeeded. Check the data before retrying.'
-          : error instanceof Error
-            ? error.message
-            : 'Unknown error';
+          : includeProvenance
+            ? 'Protected query failed'
+            : error instanceof Error
+              ? error.message
+              : 'Unknown error';
       logger.error(`Query ${queryId} failed`, { error: errorMessage, duration });
       return {
         queryId,
