@@ -15,6 +15,7 @@ import {
   createAgentRowCollector,
   resolveMaxRows,
 } from './query-result-policy';
+import { verifyTokenOrigins } from './token-origin-proof';
 import { resolveQueryProvenance } from './query-provenance';
 
 interface TableRow {
@@ -92,7 +93,10 @@ export class DatabaseService {
     }
   }
 
-  async executeQuery(request: QueryRequest): Promise<AgentQueryResult> {
+  async executeQuery(
+    request: QueryRequest,
+    authorize?: () => Promise<boolean>,
+  ): Promise<AgentQueryResult> {
     const startTime = Date.now();
     const { queryId, sql, params, timeoutMs = 30000 } = request;
     const includeProvenance = request.includeProvenance === true;
@@ -103,6 +107,7 @@ export class DatabaseService {
     let client: PoolClient | undefined;
     let inTransaction = false;
     let commitStarted = false;
+    let discard = false;
     try {
       client = await this.getPool().connect();
       const clampedTimeout = Math.max(
@@ -129,6 +134,13 @@ export class DatabaseService {
       inTransaction = true;
       const statementTimeout = includeProvenance ? remainingTimeout() : clampedTimeout;
       await client.query(`SET LOCAL statement_timeout = ${statementTimeout}`);
+
+      if (request.originGroups !== undefined) {
+        if (!includeProvenance || !request.authorizationId || !authorize || !(await authorize()))
+          throw new Error('Protected authorization expired');
+        await verifyTokenOrigins(request.originGroups, (text, values) => client!.query(text, values));
+        await client.query(`SET LOCAL statement_timeout = ${remainingTimeout()}`);
+      }
 
       const queryConfig: QueryConfig & { queryMode: 'extended' } = {
         text: readOnly ? boundReadQuery(sql, maxRows) : sql,
@@ -174,6 +186,11 @@ export class DatabaseService {
       commitStarted = true;
       await client.query(commit);
       inTransaction = false;
+      if (request.originGroups?.length) {
+        await verifyTokenOrigins(request.originGroups, (text, values) =>
+          client!.query({ text, values, query_timeout: remainingTimeout() } as QueryConfig & { query_timeout: number }),
+        );
+      }
 
       const duration = Date.now() - startTime;
       logger.info(`Query ${queryId} ok`, { duration, rowCount: result.rowCount });
@@ -187,7 +204,9 @@ export class DatabaseService {
       };
     } catch (error) {
       const duration = Date.now() - startTime;
-      const unknownWriteOutcome = commitStarted && !readOnly;
+      discard = commitStarted;
+      const committed = commitStarted && !inTransaction && !readOnly;
+      const unknownWriteOutcome = commitStarted && inTransaction && !readOnly;
       const errorMessage =
         unknownWriteOutcome
           ? 'Write outcome unknown: COMMIT may have succeeded. Check the data before retrying.'
@@ -201,13 +220,14 @@ export class DatabaseService {
         queryId,
         success: false,
         error: errorMessage,
+        ...(committed ? { terminalState: 'committed' as const } : {}),
         ...(includeProvenance && unknownWriteOutcome
           ? { terminalState: 'uncertain' }
           : {}),
         duration,
       };
     } finally {
-      if (includeProvenance && commitStarted && inTransaction) {
+      if (includeProvenance && discard) {
         client?.release(true);
       } else if (client) {
         if (inTransaction) await client.query('ROLLBACK').catch(() => {});

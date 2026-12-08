@@ -183,7 +183,25 @@ export class AgentService {
       void (async () => {
         let result: QueryResult;
         try {
-          result = await this.databaseService.executeQuery(request);
+          const socket = this.socket;
+          const authorize = request.authorizationId
+            ? async () =>
+                socket?.connected === true &&
+                (await socket
+                  .timeout(
+                    Math.max(
+                      1,
+                      Math.min(
+                        600000,
+                        (request.deadlineAt ?? Date.now()) - Date.now(),
+                      ),
+                    ),
+                  )
+                  .emitWithAck("protected_query_ready", {
+                    authorizationId: request.authorizationId,
+                  })) === true
+            : undefined;
+          result = await this.databaseService.executeQuery(request, authorize);
         } catch (error) {
           result = {
             queryId: request.queryId,
@@ -291,6 +309,7 @@ export class AgentService {
     return {
       readOnlyRequestV1: true,
       queryProvenanceV1: true,
+      tokenOriginProofV1: true,
       healthExecutionV1: true,
       healthActiveQueryId: this.healthExecutor.activeQueryId,
       clockAt: Date.now(),

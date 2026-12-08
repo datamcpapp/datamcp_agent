@@ -97,6 +97,7 @@ test('advertises provenance alongside existing handshake and heartbeat capabilit
     agent.socket = fakeSocket;
     agent.sendHeartbeat();
     assert.equal(heartbeat.capabilities.queryProvenanceV1, true);
+    assert.equal(heartbeat.capabilities.tokenOriginProofV1, true);
     assert.equal(heartbeat.capabilities.healthExecutionV1, true);
   } finally {
     await agent.stop();
@@ -455,3 +456,15 @@ test(
     }
   },
 );
+
+test('waits for fresh authorization after checkout before executing protected SQL', async () => {
+  const { database, calls } = databaseFixture({ fields: [], rows: [], catalogRows: [] });
+  const result = await database.executeQuery(
+    request('SELECT 1', { originGroups: [], authorizationId: 'fixture' }),
+    async () => false,
+  );
+  assert.equal(result.success, false);
+  assert.ok(calls.some(({statement}) => typeof statement === 'string' && statement.startsWith('BEGIN')));
+  assert.ok(calls.some(({statement}) => statement === 'ROLLBACK'));
+  assert.ok(!calls.some(({statement}) => typeof statement !== 'string'));
+});
