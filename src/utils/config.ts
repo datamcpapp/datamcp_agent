@@ -72,7 +72,7 @@ Usage:
   datamcp-agent --db <postgresql://...> --agent-token <agent_...> --connection-id <conn_...>
 
 Options:
-  --db <url>                  PostgreSQL URL. Also DATAMCP_DB_URL.
+  --db <url>                  PostgreSQL or MySQL URL (mysql://user:pass@host:3306/db). Also DATAMCP_DB_URL.
   --api-key <key>             Legacy DataMCP API key for older tunnels.
   --agent-token <token>       Agent token for a claimed tunnel.
   --connection-id <id>        DataMCP tunnel connection id.
@@ -97,7 +97,7 @@ export async function loadConfig(argv: string[] = process.argv.slice(2)): Promis
   const databaseUrl = cli.db || process.env.DATAMCP_DB_URL;
   if (!databaseUrl) {
     throw new Error(
-      '--db <postgresql://...> or DATAMCP_DB_URL is required (creds stay on this machine)',
+      '--db <postgresql://... or mysql://...> or DATAMCP_DB_URL is required (creds stay on this machine)',
     );
   }
 

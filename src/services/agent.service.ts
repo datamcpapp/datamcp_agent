@@ -8,7 +8,8 @@ import {
   HeartbeatData,
 } from "../types";
 import { logger } from "../utils/logger";
-import { DatabaseService } from "./database.service";
+import type { LocalDatabase } from "./local-database";
+import { createHash } from "node:crypto";
 import * as os from "os";
 import { VERSION } from "../version";
 import { healthTargetFingerprint } from "./health-target";
@@ -42,13 +43,17 @@ export class AgentService {
   private authenticationRejected = false;
   private agentId: string | null = null;
 
-  private readonly healthExecutor: HealthDatabaseExecutor;
+  /** PostgreSQL Health runs only against PostgreSQL targets. */
+  private readonly healthExecutor: HealthDatabaseExecutor | null;
 
   constructor(
     private config: AgentConfig,
-    private databaseService: DatabaseService,
+    private databaseService: LocalDatabase,
   ) {
-    this.healthExecutor = new HealthDatabaseExecutor(config.databaseUrl);
+    this.healthExecutor =
+      databaseService.dialect === "mysql"
+        ? null
+        : new HealthDatabaseExecutor(config.databaseUrl);
   }
 
   start(): void {
@@ -141,13 +146,22 @@ export class AgentService {
         request.queryId.length <= 128
       ) {
         void this.healthExecutor
-          .cancel(request.queryId)
+          ?.cancel(request.queryId)
           .then((result) => this.sendQueryResult(result));
       }
     });
 
     this.socket.on("execute_query", (request: QueryRequest) => {
       if (request.executionContext === "postgres-health") {
+        if (!this.healthExecutor) {
+          this.sendQueryResult({
+            queryId: request.queryId,
+            success: false,
+            error: "PostgreSQL Health is not available for MySQL agents",
+            duration: 0,
+          });
+          return;
+        }
         void this.healthExecutor
           .execute(request as HealthQueryRequest)
           .then((result) => {
@@ -283,7 +297,9 @@ export class AgentService {
 
   private sendHeartbeat(): void {
     if (!this.socket?.connected) return;
-    void this.healthExecutor.reconcileUncertain().then((results) => {
+    void (
+      this.healthExecutor?.reconcileUncertain() ?? Promise.resolve([])
+    ).then((results) => {
       for (const result of results) {
         this.pendingQueryResults.set(result.queryId, {
           result,
@@ -305,15 +321,22 @@ export class AgentService {
     this.socket.emit("heartbeat", heartbeat);
   }
 
+  private isMysql(): boolean {
+    return this.databaseService.dialect === "mysql";
+  }
+
   private capabilities(): NonNullable<HeartbeatData["capabilities"]> {
     return {
       readOnlyRequestV1: true,
-      queryProvenanceV1: true,
-      tokenOriginProofV1: true,
-      healthExecutionV1: true,
-      healthActiveQueryId: this.healthExecutor.activeQueryId,
+      dialect: this.isMysql() ? "mysql" : "postgresql",
+      queryProvenanceV1: !this.isMysql(),
+      tokenOriginProofV1: !this.isMysql(),
+      healthExecutionV1: this.healthExecutor !== null,
+      healthActiveQueryId: this.healthExecutor?.activeQueryId ?? null,
       clockAt: Date.now(),
-      targetFingerprint: healthTargetFingerprint(this.config.databaseUrl),
+      targetFingerprint: this.isMysql()
+        ? mysqlTargetFingerprint(this.config.databaseUrl)
+        : healthTargetFingerprint(this.config.databaseUrl),
     };
   }
 
@@ -354,7 +377,7 @@ export class AgentService {
       this.socket.disconnect();
       this.socket = null;
     }
-    await this.healthExecutor.close();
+    await this.healthExecutor?.close();
     await this.databaseService.closeAll();
     logger.info("Agent stopped");
   }
@@ -366,4 +389,19 @@ export class AgentService {
   getAgentId(): string | null {
     return this.agentId;
   }
+}
+
+function mysqlTargetFingerprint(databaseUrl: string): string {
+  const url = new URL(databaseUrl);
+  return createHash("sha256")
+    .update(
+      JSON.stringify([
+        url.hostname.toLowerCase(),
+        Number(url.port || 3306),
+        decodeURIComponent(url.pathname.replace(/^\//, "")),
+        decodeURIComponent(url.username),
+        "",
+      ]),
+    )
+    .digest("hex");
 }

@@ -60,6 +60,7 @@ interface IndexRow {
  * connectionId in the WS handshake.
  */
 export class DatabaseService {
+  readonly dialect = 'postgresql' as const;
   private pool: Pool | null = null;
 
   constructor(
@@ -250,6 +251,7 @@ export class DatabaseService {
         logger.info(`Schema extraction completed`, { duration, tableCount: tables.length });
 
         const schema: SchemaData = {
+          dialect: 'postgresql',
           tables,
           extractedAt: new Date().toISOString(),
         };

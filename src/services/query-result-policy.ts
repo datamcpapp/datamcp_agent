@@ -39,6 +39,10 @@ export function createAgentRowCollector<T>(maxRows: number) {
   let oversized = false;
 
   return {
+    /** True once more rows would be dropped anyway. */
+    full() {
+      return truncated || oversized;
+    },
     add(row: T) {
       if (truncated || oversized) return;
       if (result.length >= maxRows) {

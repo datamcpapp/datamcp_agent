@@ -6,7 +6,7 @@ export interface AgentConfig {
   apiKey: string | null;
   agentToken: string | null;
   connectionId: string;
-  databaseUrl: string; // postgresql://... — local-only credential
+  databaseUrl: string; // postgresql://... or mysql://... — local-only credential
   cloudUrl: string;
   agentName: string;
   heartbeatInterval: number;
@@ -73,6 +73,7 @@ export interface SchemaResult {
 }
 
 export interface SchemaData {
+  dialect?: "postgresql" | "mysql";
   tables: TableSchema[];
   extractedAt: string;
 }
@@ -127,8 +128,9 @@ export interface HealthCheckResult {
 export interface HeartbeatData {
   capabilities?: {
     readOnlyRequestV1: boolean;
-    queryProvenanceV1: true;
-    tokenOriginProofV1: true;
+    dialect: "postgresql" | "mysql";
+    queryProvenanceV1: boolean;
+    tokenOriginProofV1: boolean;
     healthExecutionV1: boolean;
     healthActiveQueryId: string | null;
     clockAt: number;
