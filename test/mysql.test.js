@@ -34,8 +34,12 @@ test('runs read queries with parameters, caps rows and keeps duplicate names', {
     assert.equal(write.success, false);
     const slow = await run(db, 'select sleep(5)', { timeoutMs: 1000 });
     assert.equal(slow.success, false);
-    const prov = await run(db, 'select 1', { includeProvenance: true });
-    assert.match(prov.error, /not supported for MySQL/);
+    const prov = await run(db, 'select c.email, upper(c.email) u from customers c limit 1', { includeProvenance: true });
+    assert.equal(prov.provenanceV1, true);
+    assert.deepEqual(prov.fields[0], { name: 'email', dataTypeID: 1043, declaredTypeId: 1043, schema: 'shop', table: 'customers', column: 'email', relationKind: 'r' });
+    assert.deepEqual(prov.fields[1], { name: 'u', dataTypeID: 1043 });
+    const unauthorized = await run(db, 'select 1', { includeProvenance: true, originGroups: [] });
+    assert.equal(unauthorized.success, false);
   } finally {
     await db.closeAll();
   }
