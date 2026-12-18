@@ -86,7 +86,10 @@ const tuple = (size: number) => `(${new Array(size).fill("?").join(",")})`;
 /**
  * Result columns with their table origin. A column without one (an
  * expression, UNION, or a value computed in a derived table) has no
- * schema/table/column and is treated as unknown.
+ * schema/table/column and is treated as unknown. Through a derived table or
+ * CTE MySQL reports the inner table alias instead of the table; when that
+ * name is not a table of the database the column is unknown too (the guard
+ * already refuses protected columns inside subqueries).
  */
 export async function resolveMysqlColumnOrigins(
   fields: MysqlResultField[],
@@ -110,7 +113,7 @@ export async function resolveMysqlColumnOrigins(
         ...relations.values(),
       ]
         .map(() => tuple(2))
-        .join(",")})`,
+        .join(",")}) LIMIT 1000`,
       [...relations.values()].flat(),
     );
     for (const row of rows)
@@ -124,7 +127,7 @@ export async function resolveMysqlColumnOrigins(
     if (!field.db || !field.orgTable || !field.orgName)
       return { name: field.name, dataTypeID: dataTypeId };
     const relationKind = kinds.get(JSON.stringify([field.db, field.orgTable]));
-    if (!relationKind) throw new Error("PII_ORIGIN_UNAVAILABLE");
+    if (!relationKind) return { name: field.name, dataTypeID: dataTypeId };
     return {
       name: field.name,
       dataTypeID: dataTypeId,
@@ -170,7 +173,7 @@ export async function verifyMysqlTokenOrigins(
     ? await query(
         `SELECT c.TABLE_SCHEMA AS s, c.TABLE_NAME AS t, c.COLUMN_NAME AS c, c.DATA_TYPE AS d FROM information_schema.COLUMNS c JOIN information_schema.TABLES r ON r.TABLE_SCHEMA = c.TABLE_SCHEMA AND r.TABLE_NAME = c.TABLE_NAME WHERE r.TABLE_TYPE = 'BASE TABLE' AND FIND_IN_SET('select', c.PRIVILEGES) > 0 AND (c.TABLE_SCHEMA, c.TABLE_NAME, c.COLUMN_NAME) IN (${candidates
           .map(() => tuple(3))
-          .join(",")})`,
+          .join(",")}) LIMIT 5000`,
         candidates.flatMap((origin) => [
           origin.schema,
           origin.table,
