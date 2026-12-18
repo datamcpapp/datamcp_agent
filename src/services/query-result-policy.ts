@@ -33,11 +33,16 @@ export function capAgentRows<T>(
 
 export function createAgentRowCollector<T>(maxRows: number) {
   const result: T[] = [];
+  const rowSizes: number[] = [];
   let bytes = 2;
   let truncated = false;
   let oversized = false;
 
   return {
+    /** True once more rows would be dropped anyway. */
+    full() {
+      return truncated || oversized;
+    },
     add(row: T) {
       if (truncated || oversized) return;
       if (result.length >= maxRows) {
@@ -57,9 +62,18 @@ export function createAgentRowCollector<T>(maxRows: number) {
         return;
       }
       result.push(row);
+      rowSizes.push(rowBytes);
       bytes += rowBytes;
     },
-    finish() {
+    finish(envelopeBytes = 0) {
+      while (bytes + envelopeBytes > MAX_BYTES && result.length > 1) {
+        result.pop();
+        bytes -= rowSizes.pop()!;
+        truncated = true;
+      }
+      if (bytes + envelopeBytes > MAX_BYTES) {
+        throw new Error('Query result exceeds the response size limit');
+      }
       if (oversized) {
         throw new Error('A query result row exceeds the response size limit');
       }

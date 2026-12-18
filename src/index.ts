@@ -3,7 +3,7 @@ import { loadConfig } from './utils/config';
 import { hasHelpFlag, hasVersionFlag, printHelp } from './utils/config';
 import { logger } from './utils/logger';
 import { AgentService } from './services/agent.service';
-import { DatabaseService } from './services/database.service';
+import { createLocalDatabase } from './services/local-database';
 import { HealthService } from './services/health.service';
 import { VERSION } from './version';
 
@@ -27,7 +27,7 @@ async function main() {
       name: config.agentName,
     });
 
-    const databaseService = new DatabaseService(
+    const databaseService = createLocalDatabase(
       config.databaseUrl,
       config.readOnlyCeiling,
     );
@@ -39,7 +39,9 @@ async function main() {
       console.error(
         `\nCannot connect to local database: ${err instanceof Error ? err.message : err}`,
       );
-      console.error('Check your --db URL and that Postgres is running.\n');
+      console.error(
+        `Check your --db URL and that ${databaseService.dialect === 'mysql' ? 'MySQL' : 'PostgreSQL'} is running.\n`,
+      );
       process.exit(2);
     }
 

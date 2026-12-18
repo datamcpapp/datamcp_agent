@@ -6,7 +6,7 @@ export interface AgentConfig {
   apiKey: string | null;
   agentToken: string | null;
   connectionId: string;
-  databaseUrl: string; // postgresql://... — local-only credential
+  databaseUrl: string; // postgresql://... or mysql://... — local-only credential
   cloudUrl: string;
   agentName: string;
   heartbeatInterval: number;
@@ -20,27 +20,44 @@ export interface AgentConfig {
  * The agent already has the database configuration locally.
  */
 export interface QueryRequest {
+  authorizationId?: string;
+  originGroups?: import("../services/token-origin-proof").TokenOrigin[][];
   queryId: string;
   sql: string;
   params: unknown[];
   timeoutMs: number;
   readOnly?: boolean;
   maxRows?: number;
+  includeProvenance?: boolean;
   executionContext?: "postgres-health";
   issuedAt?: number;
   deadlineAt?: number;
+}
+
+export interface QueryField {
+  name: string;
+  dataTypeID?: number;
+  tableID?: number;
+  columnID?: number;
+  declaredTypeId?: number;
+  schema?: string;
+  table?: string;
+  column?: string;
+  relationKind?: string;
 }
 
 export interface QueryResult {
   queryId: string;
   success: boolean;
   rows?: unknown[];
-  fields?: { name: string }[];
+  fields?: QueryField[];
+  provenanceV1?: true;
   rowCount?: number;
   truncated?: boolean;
   error?: string;
   duration: number;
-  terminalState?: "completed" | "cancelled" | "failed" | "busy" | "uncertain";
+  terminalState?:
+    "completed" | "cancelled" | "failed" | "busy" | "uncertain" | "committed";
 }
 
 export interface SchemaRequest {
@@ -56,6 +73,7 @@ export interface SchemaResult {
 }
 
 export interface SchemaData {
+  dialect?: "postgresql" | "mysql";
   tables: TableSchema[];
   extractedAt: string;
 }
@@ -110,6 +128,9 @@ export interface HealthCheckResult {
 export interface HeartbeatData {
   capabilities?: {
     readOnlyRequestV1: boolean;
+    dialect: "postgresql" | "mysql";
+    queryProvenanceV1: boolean;
+    tokenOriginProofV1: boolean;
     healthExecutionV1: boolean;
     healthActiveQueryId: string | null;
     clockAt: number;
