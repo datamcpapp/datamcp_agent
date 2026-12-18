@@ -329,8 +329,8 @@ export class AgentService {
     return {
       readOnlyRequestV1: true,
       dialect: this.isMysql() ? "mysql" : "postgresql",
-      queryProvenanceV1: !this.isMysql(),
-      tokenOriginProofV1: !this.isMysql(),
+      queryProvenanceV1: true,
+      tokenOriginProofV1: true,
       healthExecutionV1: this.healthExecutor !== null,
       healthActiveQueryId: this.healthExecutor?.activeQueryId ?? null,
       clockAt: Date.now(),

@@ -11,6 +11,11 @@ import {
 } from "../types";
 import { logger } from "../utils/logger";
 import { createAgentRowCollector, resolveMaxRows } from "./query-result-policy";
+import {
+  MYSQL_ANALYZED_SQL_MODE,
+  resolveMysqlColumnOrigins,
+  verifyMysqlTokenOrigins,
+} from "./mysql-provenance";
 
 const READ_STATEMENT = /^(?:select|with|values|table)\b/i;
 
@@ -101,19 +106,15 @@ export class MysqlDatabaseService {
       throw new Error("unexpected query result");
   }
 
-  async executeQuery(request: QueryRequest): Promise<AgentQueryResult> {
+  async executeQuery(
+    request: QueryRequest,
+    authorize?: () => Promise<boolean>,
+  ): Promise<AgentQueryResult> {
     const startTime = Date.now();
     const { queryId, params, timeoutMs = 30000 } = request;
     const readOnly = this.readOnlyCeiling || request.readOnly !== false;
     const maxRows = resolveMaxRows(request.maxRows);
-    if (request.includeProvenance || request.originGroups !== undefined) {
-      return {
-        queryId,
-        success: false,
-        error: "Protected queries are not supported for MySQL agents yet",
-        duration: Date.now() - startTime,
-      };
-    }
+    const includeProvenance = request.includeProvenance === true;
     const clampedTimeout = Math.max(
       1000,
       Math.min(600_000, Math.floor(timeoutMs)),
@@ -134,6 +135,7 @@ export class MysqlDatabaseService {
     let inTransaction = false;
     let commitStarted = false;
     let destroy = false;
+    let sessionSqlMode: string | undefined;
     try {
       conn = await this.getPool().getConnection();
       const sql = stripTrailingSemicolon(request.sql);
@@ -143,10 +145,34 @@ export class MysqlDatabaseService {
         );
       }
       await conn.query(`SET SESSION max_execution_time = ${remaining()}`);
+      if (includeProvenance) {
+        // Quotes and backslashes must mean what the cloud's analysis assumed.
+        const [mode] = await conn.query("SELECT @@SESSION.sql_mode AS m");
+        sessionSqlMode = String((mode as Array<{ m: unknown }>)[0]?.m ?? "");
+        await conn.query(MYSQL_ANALYZED_SQL_MODE);
+      }
       await conn.query(
         readOnly ? "START TRANSACTION READ ONLY" : "START TRANSACTION",
       );
       inTransaction = true;
+      const catalog = async (text: string, values: unknown[]) => {
+        const [rows] = await conn!.query({
+          sql: text,
+          values,
+          timeout: remaining(),
+        });
+        return rows as Record<string, unknown>[];
+      };
+      if (request.originGroups !== undefined) {
+        if (
+          !includeProvenance ||
+          !request.authorizationId ||
+          !authorize ||
+          !(await authorize())
+        )
+          throw new Error("Protected authorization expired");
+        await verifyMysqlTokenOrigins(request.originGroups, catalog);
+      }
 
       const collector = createAgentRowCollector<unknown[]>(maxRows);
       let fields: FieldPacket[] = [];
@@ -195,11 +221,35 @@ export class MysqlDatabaseService {
         query.on("end", () => finish());
       });
 
+      // After an overflow the session is gone; catalog reads use the pool.
+      const provenance = includeProvenance
+        ? await resolveMysqlColumnOrigins(
+            fields.map((field) => ({
+              name: field.name,
+              db: field.db,
+              orgTable: field.orgTable,
+              orgName: field.orgName,
+              columnType: field.columnType,
+              characterSet: field.characterSet,
+            })),
+            destroy
+              ? async (text, values) => {
+                  const [rows] = await this.getPool().query({
+                    sql: text,
+                    values,
+                    timeout: remaining(),
+                  });
+                  return rows as Record<string, unknown>[];
+                }
+              : catalog,
+          )
+        : undefined;
       const response: AgentQueryResult = {
         queryId,
         success: true,
         rows: [],
-        fields: fields.map((field) => ({ name: field.name })),
+        fields: provenance ?? fields.map((field) => ({ name: field.name })),
+        ...(includeProvenance ? { provenanceV1: true } : {}),
         rowCount: 0,
         truncated: false,
         duration: 0,
@@ -229,9 +279,11 @@ export class MysqlDatabaseService {
       destroy = destroy || commitStarted;
       const errorMessage = unknownWriteOutcome
         ? "Write outcome unknown: COMMIT may have succeeded. Check the data before retrying."
-        : error instanceof Error
-          ? error.message
-          : "Unknown error";
+        : includeProvenance
+          ? "Protected query failed"
+          : error instanceof Error
+            ? error.message
+            : "Unknown error";
       logger.error(`Query ${queryId} failed`, {
         error: errorMessage,
         duration,
@@ -251,7 +303,16 @@ export class MysqlDatabaseService {
           await conn
             .query("SET SESSION max_execution_time = 0")
             .catch(() => {});
-          conn.release();
+          const restored =
+            sessionSqlMode === undefined ||
+            (await conn
+              .query("SET SESSION sql_mode = ?", [sessionSqlMode])
+              .then(
+                () => true,
+                () => false,
+              ));
+          if (restored) conn.release();
+          else conn.destroy();
         }
       }
     }
